@@ -43,20 +43,21 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ================= 🔧 全局常量 =================
-PAGE_PARAM = "page"          # 分页参数名；若 ?page=2 无效，改成 pageNo / current / pageIndex
+PAGE_PARAM = "page"          # 分页参数名
 LOW_FREQ_MAX_PAGES = 60      # 低频最多翻页数
 API_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://166w2.com/"}
 API_BASE = "https://data.kai8.us/api/lottery"
 
-# ================= 🗄️ 云端数据库配置（编码修复） =================
+# ================= 🗄️ 云端数据库配置（编码修复 + 去除硬编码密码） =================
 @st.cache_resource
 def get_db_engine():
     try:
         db_url = st.secrets["DB_URL"]
     except Exception:
-        st.error("❌ 未配置 DB_URL，请在 Streamlit secrets 中设置（已移除硬编码密码）")
+        st.error("❌ 未配置 DB_URL，请在 Streamlit secrets 中设置")
         st.stop()
 
+    # 确保连接强制 UTF8
     if "client_encoding" not in db_url:
         sep = "&" if "?" in db_url else "?"
         db_url = f"{db_url}{sep}client_encoding=utf8"
@@ -69,7 +70,7 @@ def get_db_engine():
             "connect_timeout": 10,
             "options": "-c client_encoding=UTF8",
         },
-        encoding="utf-8",
+        # ❌ 已移除 encoding="utf-8" 以兼容 SQLAlchemy 2.0
     )
 
 engine = get_db_engine()
@@ -112,7 +113,6 @@ LOTTERY_MAP = {
     "加拿大六合彩": {"code": "JNDLHC", "type": "gpc"}
 }
 
-# ---------- ✅ 新增：统一去重写入（按 (lottery_name, issue)） ----------
 def upsert_new_rows(df_new, lottery_name):
     """按 (lottery_name, issue) 去重写入，支持补历史断档。返回新增条数。"""
     if df_new is None or df_new.empty:
@@ -122,13 +122,11 @@ def upsert_new_rows(df_new, lottery_name):
     df_new["issue"] = df_new["issue"].astype(str).str.strip()
     df_new["draw_time"] = pd.to_datetime(df_new["draw_time"], errors="coerce").dt.tz_localize(None)
     df_new = df_new.dropna(subset=["draw_time", "draw_code"])
-    # 源内去重
     df_new = df_new.drop_duplicates(subset=["lottery_name", "issue"], keep="first")
 
     if df_new.empty:
         return 0
 
-    # 库内去重：只查本次涉及的期号，避免全表拉取
     issues = df_new["issue"].tolist()
     try:
         existing = pd.read_sql(
@@ -152,7 +150,6 @@ def upsert_new_rows(df_new, lottery_name):
         return 0
 
 
-# ---------- ✅ 改写：低频分页抓全量 ----------
 def fetch_low_freq_kai8(lottery_name, max_pages=LOW_FREQ_MAX_PAGES):
     """分页抓取该彩种全部历史。返回 DataFrame(lottery_name, issue, draw_time, draw_code)。"""
     config = LOTTERY_MAP.get(lottery_name)
@@ -190,7 +187,6 @@ def fetch_low_freq_kai8(lottery_name, max_pages=LOW_FREQ_MAX_PAGES):
     return pd.DataFrame(rows)
 
 
-# ---------- ✅ 改写：低频同步 = 分页抓全量 + 去重补档 ----------
 def force_sync_low_freq(lottery_name):
     config = LOTTERY_MAP.get(lottery_name)
     if not config:
@@ -206,7 +202,6 @@ def force_sync_low_freq(lottery_name):
     return f"✅ 已是最新（抓取 {len(df)} 条，去重后无新增）"
 
 
-# ---------- 高频同步（保持原逻辑，但改用 upsert_new_rows 去重） ----------
 def auto_sync_high_freq(lottery_name):
     config = LOTTERY_MAP.get(lottery_name)
     if not config: return False
