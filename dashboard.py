@@ -43,10 +43,12 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ================= 🔧 全局常量 =================
-PAGE_PARAM = "page"
-LOW_FREQ_MAX_PAGES = 60
-API_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://166w2.com/"}
-API_BASE = "https://data.kai8.us/api/lottery"
+API_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://166w5.com/", "Accept": "application/json"}
+URL_DPC = "https://data.kai8.us/api/lottery/history_dpc/KAI166/{code}/{year}/{page}/{per_page}"
+URL_ISSUE = "https://data.kai8.us/api/lottery/issue/KAI166/{code}"
+URL_GPC = "https://data.kai8.us/api/lottery/history_gpc/KAI166/{code}/{y}-{m:02d}-{d:02d}/{h}/30"
+PER_PAGE = 30
+LOW_FREQ_START_YEAR = 2022   # 低频抓取起始年份，可按需改小/改大
 
 # ================= 🗄️ 云端数据库配置（兼容 SQLAlchemy 2.0） =================
 @st.cache_resource
@@ -112,6 +114,7 @@ LOTTERY_MAP = {
 }
 
 def upsert_new_rows(df_new, lottery_name):
+    """按 (lottery_name, issue) 去重写入，支持补历史断档。返回新增条数。"""
     if df_new is None or df_new.empty:
         return 0
 
@@ -146,54 +149,102 @@ def upsert_new_rows(df_new, lottery_name):
         st.error(f"❌ 写入数据库失败: {e}")
         return 0
 
-def fetch_low_freq_kai8(lottery_name, max_pages=LOW_FREQ_MAX_PAGES):
+
+# ---------- ✅ 套用成功脚本：低频按年翻页抓取 ----------
+def fetch_low_freq_year(lottery_name, year, existing_issues):
     config = LOTTERY_MAP.get(lottery_name)
     if not config:
-        return pd.DataFrame()
-
-    rows = []
-    today = datetime.today()
-    y, m, d = today.strftime("%Y"), today.month, today.day
-
-    for page in range(1, max_pages + 1):
-        url = f"{API_BASE}/history_dpc/KAI166/{config['code']}/{y}/{m}/{d}?{PAGE_PARAM}={page}"
+        return []
+    code = config["code"]
+    new_rows = []
+    page = 1
+    while True:
+        url = URL_DPC.format(code=code, year=year, page=page, per_page=PER_PAGE)
         try:
-            r = requests.get(url, headers=API_HEADERS, timeout=8)
+            r = requests.get(url, headers=API_HEADERS, timeout=15)
             if r.status_code != 200:
                 break
-            data = r.json().get("data", {})
-            lst = data.get("list", [])
-            if not lst:
+            js = r.json()
+            if js.get("status") != 0:
                 break
-            for item in lst:
-                rows.append({
-                    "lottery_name": lottery_name,
-                    "issue": str(item.get("issue")).strip(),
-                    "draw_time": item.get("draw_time"),
-                    "draw_code": item.get("draw_code"),
-                })
-            page_count = int(data.get("pageCount", 1) or 1)
-            if page >= page_count:
+            data = js.get("data") or {}
+            items = data.get("list") or []
+            page_count = data.get("pageCount") or 0
+            for it in items:
+                issue = str(it.get("issue")).strip()
+                if issue not in existing_issues:
+                    new_rows.append({
+                        "lottery_name": lottery_name,
+                        "issue": issue,
+                        "draw_time": it.get("draw_time"),
+                        "draw_code": it.get("draw_code"),
+                    })
+                    existing_issues.add(issue)
+            if page >= page_count or not items:
                 break
+            page += 1
+            time.sleep(0.05)
         except Exception:
             break
-        time.sleep(0.02)
+    return new_rows
 
-    return pd.DataFrame(rows)
+
+def fetch_low_freq_latest(lottery_name):
+    config = LOTTERY_MAP.get(lottery_name)
+    if not config:
+        return None
+    url = URL_ISSUE.format(code=config["code"])
+    try:
+        r = requests.get(url, headers=API_HEADERS, timeout=10)
+        if r.status_code == 200:
+            js = r.json()
+            if js.get("status") == 0 and js.get("data"):
+                it = js["data"]
+                return {
+                    "lottery_name": lottery_name,
+                    "issue": str(it.get("issue")).strip(),
+                    "draw_time": it.get("draw_time"),
+                    "draw_code": it.get("draw_code"),
+                }
+    except Exception:
+        pass
+    return None
+
 
 def force_sync_low_freq(lottery_name):
+    """按年翻页抓全量 + 补最新一期 + 去重入库"""
     config = LOTTERY_MAP.get(lottery_name)
     if not config:
         return "未知彩种"
 
-    df = fetch_low_freq_kai8(lottery_name)
-    if df.empty:
-        return "⚠️ 抓取失败: 接口本次未返回任何数据"
+    try:
+        existing_df = pd.read_sql(
+            text("SELECT issue FROM lottery_data WHERE lottery_name = :ln"),
+            engine, params={"ln": lottery_name},
+        )
+        existing_issues = set(existing_df["issue"].astype(str).str.strip()) if not existing_df.empty else set()
+    except Exception as e:
+        return f"❌ 读取数据库失败: {e}"
 
-    n = upsert_new_rows(df, lottery_name)
-    if n:
-        return f"✅ 补齐完成，新增 {n} 条（抓取 {len(df)} 条，去重后入库）"
-    return f"✅ 已是最新（抓取 {len(df)} 条，去重后无新增）"
+    start_year = LOW_FREQ_START_YEAR
+    end_year = datetime.today().year
+    all_new = []
+    for year in range(start_year, end_year + 1):
+        rows = fetch_low_freq_year(lottery_name, year, existing_issues)
+        all_new.extend(rows)
+
+    latest = fetch_low_freq_latest(lottery_name)
+    if latest and latest["issue"] not in existing_issues:
+        all_new.append(latest)
+        existing_issues.add(latest["issue"])
+
+    if not all_new:
+        return "✅ 已是最新（全量抓取后无新增）"
+
+    df_new = pd.DataFrame(all_new)
+    n = upsert_new_rows(df_new, lottery_name)
+    return f"✅ 补齐完成，新增 {n} 条（抓取 {len(df_new)} 条，去重后入库）"
+
 
 def auto_sync_high_freq(lottery_name):
     config = LOTTERY_MAP.get(lottery_name)
@@ -218,7 +269,7 @@ def auto_sync_high_freq(lottery_name):
         target_date = start_date + timedelta(days=day_offset)
         y, m, d = target_date.strftime("%Y"), target_date.month, target_date.day
         for h in range(24):
-            url = f"{API_BASE}/history_gpc/KAI166/{config['code']}/{y}-{m:02d}-{d:02d}/{h}/30"
+            url = URL_GPC.format(code=config["code"], y=y, m=m, d=d, h=h)
             try:
                 res = requests.get(url, headers=API_HEADERS, timeout=5)
                 if res.status_code == 200:
@@ -238,6 +289,7 @@ def auto_sync_high_freq(lottery_name):
     df_new = pd.DataFrame(all_new_data)
     n = upsert_new_rows(df_new, lottery_name)
     return n > 0
+
 
 # ================= 💾 数据库缓存层 =================
 @st.cache_data(ttl=10, show_spinner=False)
