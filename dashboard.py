@@ -1,4 +1,4 @@
-import streamlit as st
+﻿import streamlit as st
 import pandas as pd
 import plotly.express as px
 import os
@@ -42,15 +42,35 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# ================= 🗄️ 云端数据库配置 =================
-try:
-    DB_URL = st.secrets["DB_URL"]
-except:
-    DB_URL = "postgresql+psycopg2://postgres.ishhmayoclgbnwdwojim:PPOOIIpoipoi8899@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres"
+# ================= 🔧 全局常量 =================
+PAGE_PARAM = "page"          # 分页参数名；若 ?page=2 无效，改成 pageNo / current / pageIndex
+LOW_FREQ_MAX_PAGES = 60      # 低频最多翻页数
+API_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://166w2.com/"}
+API_BASE = "https://data.kai8.us/api/lottery"
 
+# ================= 🗄️ 云端数据库配置（编码修复） =================
 @st.cache_resource
 def get_db_engine():
-    return create_engine(DB_URL)
+    try:
+        db_url = st.secrets["DB_URL"]
+    except Exception:
+        st.error("❌ 未配置 DB_URL，请在 Streamlit secrets 中设置（已移除硬编码密码）")
+        st.stop()
+
+    if "client_encoding" not in db_url:
+        sep = "&" if "?" in db_url else "?"
+        db_url = f"{db_url}{sep}client_encoding=utf8"
+
+    return create_engine(
+        db_url,
+        pool_pre_ping=True,
+        pool_recycle=1800,
+        connect_args={
+            "connect_timeout": 10,
+            "options": "-c client_encoding=UTF8",
+        },
+        encoding="utf-8",
+    )
 
 engine = get_db_engine()
 
@@ -92,130 +112,156 @@ LOTTERY_MAP = {
     "加拿大六合彩": {"code": "JNDLHC", "type": "gpc"}
 }
 
+# ---------- ✅ 新增：统一去重写入（按 (lottery_name, issue)） ----------
+def upsert_new_rows(df_new, lottery_name):
+    """按 (lottery_name, issue) 去重写入，支持补历史断档。返回新增条数。"""
+    if df_new is None or df_new.empty:
+        return 0
+
+    df_new = df_new.copy()
+    df_new["issue"] = df_new["issue"].astype(str).str.strip()
+    df_new["draw_time"] = pd.to_datetime(df_new["draw_time"], errors="coerce").dt.tz_localize(None)
+    df_new = df_new.dropna(subset=["draw_time", "draw_code"])
+    # 源内去重
+    df_new = df_new.drop_duplicates(subset=["lottery_name", "issue"], keep="first")
+
+    if df_new.empty:
+        return 0
+
+    # 库内去重：只查本次涉及的期号，避免全表拉取
+    issues = df_new["issue"].tolist()
+    try:
+        existing = pd.read_sql(
+            text("SELECT issue FROM lottery_data WHERE lottery_name = :ln AND issue = ANY(:ids)"),
+            engine, params={"ln": lottery_name, "ids": issues},
+        )["issue"].astype(str).str.strip().tolist()
+    except Exception as e:
+        st.error(f"❌ 查询库内期号失败: {e}")
+        return 0
+
+    df_new = df_new[~df_new["issue"].isin(existing)]
+    if df_new.empty:
+        return 0
+
+    try:
+        df_new.to_sql("lottery_data", engine, if_exists="append", index=False)
+        load_data_from_db.clear()
+        return len(df_new)
+    except Exception as e:
+        st.error(f"❌ 写入数据库失败: {e}")
+        return 0
+
+
+# ---------- ✅ 改写：低频分页抓全量 ----------
+def fetch_low_freq_kai8(lottery_name, max_pages=LOW_FREQ_MAX_PAGES):
+    """分页抓取该彩种全部历史。返回 DataFrame(lottery_name, issue, draw_time, draw_code)。"""
+    config = LOTTERY_MAP.get(lottery_name)
+    if not config:
+        return pd.DataFrame()
+
+    rows = []
+    today = datetime.today()
+    y, m, d = today.strftime("%Y"), today.month, today.day
+
+    for page in range(1, max_pages + 1):
+        url = f"{API_BASE}/history_dpc/KAI166/{config['code']}/{y}/{m}/{d}?{PAGE_PARAM}={page}"
+        try:
+            r = requests.get(url, headers=API_HEADERS, timeout=8)
+            if r.status_code != 200:
+                break
+            data = r.json().get("data", {})
+            lst = data.get("list", [])
+            if not lst:
+                break
+            for item in lst:
+                rows.append({
+                    "lottery_name": lottery_name,
+                    "issue": str(item.get("issue")).strip(),
+                    "draw_time": item.get("draw_time"),
+                    "draw_code": item.get("draw_code"),
+                })
+            page_count = int(data.get("pageCount", 1) or 1)
+            if page >= page_count:
+                break
+        except Exception:
+            break
+        time.sleep(0.02)
+
+    return pd.DataFrame(rows)
+
+
+# ---------- ✅ 改写：低频同步 = 分页抓全量 + 去重补档 ----------
 def force_sync_low_freq(lottery_name):
     config = LOTTERY_MAP.get(lottery_name)
-    if not config: return "未知彩种"
-    
-    try:
-        df_old = pd.read_sql(f"SELECT draw_time, issue FROM lottery_data WHERE lottery_name = '{lottery_name}' ORDER BY draw_time DESC LIMIT 1", engine)
-        db_max_issue = 0 if df_old.empty else int(df_old.iloc[0]['issue'])
-    except Exception as e:
-        return f"❌ 读取数据库失败: {e}"
+    if not config:
+        return "未知彩种"
 
-    all_new_data = []
-    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://166w2.com/"}
-    
-    url = f"https://data.kai8.us/api/lottery/issue/KAI166/{config['code']}"
-    try:
-        res = requests.get(url, headers=headers, timeout=5)
-        if res.status_code == 200:
-            data = res.json().get("data", {})
-            if data and "issue" in data:
-                all_new_data.append({
-                    "lottery_name": lottery_name, 
-                    "issue": str(data.get("issue")).strip(), 
-                    "draw_time": data.get("draw_time") or data.get("next_time"), 
-                    "draw_code": data.get("draw_code")
-                })
-    except Exception: pass
-        
-    if not all_new_data or int(all_new_data[0]["issue"]) <= db_max_issue:
-        end_date = datetime.today().date()
-        start_date = end_date - timedelta(days=3)
-        for day_offset in range(4):
-            target_date = start_date + timedelta(days=day_offset)
-            y, m, d = target_date.strftime("%Y"), target_date.month, target_date.day
-            url = f"https://data.kai8.us/api/lottery/history_dpc/KAI166/{config['code']}/{y}/{m}/{d}"
-            try:
-                res = requests.get(url, headers=headers, timeout=5)
-                if res.status_code == 200:
-                    for item in res.json().get("data", {}).get("list", []):
-                        all_new_data.append({"lottery_name": lottery_name, "issue": str(item.get("issue")).strip(), "draw_time": item.get("draw_time"), "draw_code": item.get("draw_code")})
-            except Exception: pass
-            time.sleep(0.02)
+    df = fetch_low_freq_kai8(lottery_name)
+    if df.empty:
+        return "⚠️ 抓取失败: 接口本次未返回任何数据"
 
-    if not all_new_data:
-        return f"⚠️ 抓取失败: 接口本次未返回任何数据"
+    n = upsert_new_rows(df, lottery_name)
+    if n:
+        return f"✅ 补齐完成，新增 {n} 条（抓取 {len(df)} 条，去重后入库）"
+    return f"✅ 已是最新（抓取 {len(df)} 条，去重后无新增）"
 
-    df_new = pd.DataFrame(all_new_data)
-    df_new = df_new.dropna(subset=['draw_time', 'draw_code'])
-    df_new['issue'] = df_new['issue'].astype(str).str.strip()
-    df_new['issue_int'] = pd.to_numeric(df_new['issue'], errors='coerce').fillna(0).astype(int)
-    df_new = df_new[df_new['issue_int'] > db_max_issue]
-    
-    if df_new.empty:
-        return f"✅ 已是最新（未返回比 {db_max_issue} 更大的期号）"
 
-    df_new['draw_time'] = pd.to_datetime(df_new['draw_time'], errors='coerce').dt.tz_localize(None)
-    df_new = df_new.dropna(subset=['draw_time']).drop_duplicates(subset=['lottery_name', 'issue'], keep='first')
-
-    try:
-        existing = pd.read_sql(f"SELECT issue FROM lottery_data WHERE lottery_name = '{lottery_name}'", engine)['issue'].astype(str).str.strip().tolist()
-        df_new = df_new[~df_new['issue'].isin(existing)]
-
-        if not df_new.empty:
-            df_to_save = df_new.drop(columns=['issue_int'])
-            df_to_save.to_sql('lottery_data', engine, if_exists='append', index=False)
-            load_data_from_db.clear()
-            return f"✅ 补齐完成，新增 {len(df_new)} 条！最新一期: {df_new['issue_int'].max()}"
-        else:
-            return f"✅ 已是最新（接口数据已存在于库）"
-    except Exception as e:
-        return f"❌ 写入数据库失败: {e}"
-
+# ---------- 高频同步（保持原逻辑，但改用 upsert_new_rows 去重） ----------
 def auto_sync_high_freq(lottery_name):
     config = LOTTERY_MAP.get(lottery_name)
     if not config: return False
     end_date = datetime.today().date()
     try:
-        df_old = pd.read_sql(f"SELECT draw_time FROM lottery_data WHERE lottery_name = '{lottery_name}' ORDER BY draw_time DESC LIMIT 1", engine)
+        df_old = pd.read_sql(
+            text("SELECT draw_time FROM lottery_data WHERE lottery_name = :ln ORDER BY draw_time DESC LIMIT 1"),
+            engine, params={"ln": lottery_name},
+        )
         start_date = end_date - timedelta(days=3) if df_old.empty else pd.to_datetime(df_old.iloc[0]['draw_time']).date()
-    except Exception: return False
+    except Exception:
+        return False
 
     if start_date > end_date: return False
     delta_days = (end_date - start_date).days + 1
-    if delta_days > 30: start_date, delta_days = end_date - timedelta(days=30), 31
-        
+    if delta_days > 30:
+        start_date, delta_days = end_date - timedelta(days=30), 31
+
     all_new_data = []
-    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://166w2.com/"}
     for day_offset in range(delta_days):
         target_date = start_date + timedelta(days=day_offset)
         y, m, d = target_date.strftime("%Y"), target_date.month, target_date.day
         for h in range(24):
-            url = f"https://data.kai8.us/api/lottery/history_gpc/KAI166/{config['code']}/{y}-{m:02d}-{d:02d}/{h}/30"
+            url = f"{API_BASE}/history_gpc/KAI166/{config['code']}/{y}-{m:02d}-{d:02d}/{h}/30"
             try:
-                res = requests.get(url, headers=headers, timeout=5)
+                res = requests.get(url, headers=API_HEADERS, timeout=5)
                 if res.status_code == 200:
                     for item in res.json().get("data", {}).get("list", []):
-                        all_new_data.append({"lottery_name": lottery_name, "issue": str(item.get("issue")).strip(), "draw_time": item.get("draw_time"), "draw_code": item.get("draw_code")})
-            except Exception: pass
+                        all_new_data.append({
+                            "lottery_name": lottery_name,
+                            "issue": str(item.get("issue")).strip(),
+                            "draw_time": item.get("draw_time"),
+                            "draw_code": item.get("draw_code"),
+                        })
+            except Exception:
+                pass
             time.sleep(0.01)
-            
-    if not all_new_data: return False
-    
-    df_new = pd.DataFrame(all_new_data)
-    df_new['issue'] = df_new['issue'].astype(str).str.strip()
-    df_new['draw_time'] = pd.to_datetime(df_new['draw_time'], errors='coerce').dt.tz_localize(None)
-    df_new = df_new.dropna(subset=['draw_time']).drop_duplicates(subset=['lottery_name', 'issue'], keep='first')
 
-    try:
-        existing = pd.read_sql(f"SELECT issue FROM lottery_data WHERE lottery_name = '{lottery_name}'", engine)['issue'].astype(str).str.strip().tolist()
-        df_new = df_new[~df_new['issue'].isin(existing)]
-        if not df_new.empty:
-            df_new.to_sql('lottery_data', engine, if_exists='append', index=False)
-            load_data_from_db.clear()
-            return True
-    except Exception: pass
-    return False
+    if not all_new_data:
+        return False
+    df_new = pd.DataFrame(all_new_data)
+    n = upsert_new_rows(df_new, lottery_name)
+    return n > 0
+
 
 # ================= 💾 数据库缓存层 =================
 @st.cache_data(ttl=10, show_spinner=False)
 def load_data_from_db(lottery_name):
-    query = f"SELECT issue as 期号, draw_time as 开奖日期, draw_code as 开奖号码 FROM lottery_data WHERE lottery_name = '{lottery_name}'"
-    df = pd.read_sql(query, engine)
+    query = text("SELECT issue as 期号, draw_time as 开奖日期, draw_code as 开奖号码 "
+                 "FROM lottery_data WHERE lottery_name = :ln")
+    df = pd.read_sql(query, engine, params={"ln": lottery_name})
     df["开奖日期"] = pd.to_datetime(df["开奖日期"], errors='coerce').dt.tz_localize(None)
     df["日期_only"] = df["开奖日期"].dt.date
     return df.dropna(subset=["开奖日期"]).sort_values(by="期号", ascending=True)
+
 
 # ================= 💾 方案云端保存 =================
 def save_scheme_to_db(scheme):
@@ -225,7 +271,7 @@ def save_scheme_to_db(scheme):
             conn.execute(text("DELETE FROM saved_schemes WHERE id = :id"), {"id": scheme["id"]})
             df.to_sql('saved_schemes', engine, if_exists='append', index=False)
         st.toast(f"方案 '{scheme['name']}' 已保存至云端", icon="✅")
-    except Exception as e: 
+    except Exception as e:
         st.error(f"方案保存云端失败: {e}")
 
 def save_batch_schemes_to_db(schemes):
@@ -234,7 +280,6 @@ def save_batch_schemes_to_db(schemes):
         ids = [s["id"] for s in schemes]
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM saved_schemes WHERE id = ANY(:ids)"), {"ids": ids})
-        
         df = pd.DataFrame([{"id": s["id"], "scheme_json": json.dumps(s)} for s in schemes])
         df.to_sql('saved_schemes', engine, if_exists='append', index=False)
     except Exception as e:
@@ -245,7 +290,7 @@ def delete_scheme_from_db(scheme_id):
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM saved_schemes WHERE id = :id"), {"id": scheme_id})
         st.toast("方案已从云端删除", icon="🗑️")
-    except Exception as e: 
+    except Exception as e:
         st.error(f"方案删除失败: {e}")
 
 def load_schemes():
@@ -261,9 +306,9 @@ def load_schemes():
         st.error(f"🚨 读取方案失败，请检查云端数据库连接！ {e}")
         return []
 
-if 'schemes' not in st.session_state: 
-    st.session_state.schemes = load_schemes() 
-if 'editing_id' not in st.session_state: 
+if 'schemes' not in st.session_state:
+    st.session_state.schemes = load_schemes()
+if 'editing_id' not in st.session_state:
     st.session_state.editing_id = None
 if 'sync_msg' not in st.session_state:
     st.session_state.sync_msg = None
@@ -291,7 +336,6 @@ def parse_draw(row):
 st.sidebar.markdown("### 全局控制")
 st.sidebar.markdown("**📅 快捷时间**")
 
-import calendar
 today = datetime.today().date()
 
 this_week_start = today - timedelta(days=today.weekday())
@@ -347,7 +391,7 @@ with st.sidebar.expander(form_title, expanded=is_editing):
     scheme_name = st.text_input("方案名称", value=def_name)
     group_name = st.text_input("所属组合 (可选)", value=def_group, placeholder="比如：544大方案")
     category = st.selectbox("玩法类目", ["连码复式", "连码对碰", "特码类"], index=["连码复式", "连码对碰", "特码类"].index(def_cat))
-    
+
     if is_editing:
         odds_val_1 = float(edit_scheme.get('odds_1') or 700.0)
         odds_val_2 = float(edit_scheme.get('odds_2') or 125.0)
@@ -364,12 +408,7 @@ with st.sidebar.expander(form_title, expanded=is_editing):
     elif category == "连码复式":
         sub_cat = st.selectbox("玩法细分", ["3中3", "3中2", "2中2", "特串"], index=["3中3", "3中2", "2中2", "特串"].index(def_sub) if def_sub in ["3中3", "3中2", "2中2", "特串"] else 0)
         numbers_str = st.text_input("号码池", value=def_nums)
-        
-        if sub_cat == "特串":
-            numbers2_str = "" 
-        else:
-            numbers2_str = ""
-            
+        numbers2_str = ""
         if sub_cat == "3中2":
             col1, col2 = st.columns(2)
             with col1: odds_val_1 = st.number_input("中2个赔率", value=odds_val_1, step=1.0)
@@ -379,7 +418,7 @@ with st.sidebar.expander(form_title, expanded=is_editing):
             odds_val_1 = st.number_input("手动设置赔率", value=odds_val_1 if is_editing else default_odds, step=1.0)
             odds_val_2 = None
         pos_index = 0
-    else: 
+    else:
         sub_cat = st.selectbox("玩法细分", ["3中3", "3中2", "2中2", "特串"], index=["3中3", "3中2", "2中2", "特串"].index(def_sub) if def_sub in ["3中3", "3中2", "2中2", "特串"] else 0)
         numbers_str = st.text_input("左边号码组 (组A)", value=def_nums)
         numbers2_str = st.text_input("右边号码组 (组B)", value=def_nums2)
@@ -401,12 +440,12 @@ with st.sidebar.expander(form_title, expanded=is_editing):
         try:
             num_pool = [int(x) for x in re.findall(r'\d+', str(numbers_str))]
             num_pool2 = [int(x) for x in re.findall(r'\d+', str(numbers2_str))] if numbers2_str else []
-            
+
             new_scheme = {
                 "id": edit_scheme['id'] if is_editing else str(uuid.uuid4()),
-                "name": scheme_name, "group_name": group_name, "category": category, 
-                "sub_type": sub_cat, "pos_index": pos_index, "numbers": num_pool, "numbers2": num_pool2, 
-                "bet": bet_amount, "rebate": rebate, "odds_1": odds_val_1, "odds_2": odds_val_2, 
+                "name": scheme_name, "group_name": group_name, "category": category,
+                "sub_type": sub_cat, "pos_index": pos_index, "numbers": num_pool, "numbers2": num_pool2,
+                "bet": bet_amount, "rebate": rebate, "odds_1": odds_val_1, "odds_2": odds_val_2,
                 "active": edit_scheme['active'] if is_editing else True
             }
             if is_editing:
@@ -415,13 +454,13 @@ with st.sidebar.expander(form_title, expanded=is_editing):
                 st.session_state.editing_id = None
             else:
                 st.session_state.schemes.append(new_scheme)
-            
-            save_scheme_to_db(new_scheme) 
+
+            save_scheme_to_db(new_scheme)
             st.rerun()
-        except Exception as e: 
+        except Exception as e:
             st.error(f"操作失败: {e}")
     if is_editing:
-        if st.button("取消修改", use_container_width=True): 
+        if st.button("取消修改", use_container_width=True):
             st.session_state.editing_id = None
             st.rerun()
 
@@ -429,14 +468,14 @@ active_schemes = []
 def render_scheme_row(s):
     c1, c2, c3 = st.columns([3, 1.2, 1.2])
     is_active = c1.checkbox(s['name'], value=s['active'], key=f"chk_{s['id']}")
-    if is_active != s['active']: 
+    if is_active != s['active']:
         s['active'] = is_active
         save_scheme_to_db(s)
-    if c2.button("改", key=f"e_{s['id']}", use_container_width=True): 
+    if c2.button("改", key=f"e_{s['id']}", use_container_width=True):
         st.session_state.editing_id = s['id']; st.rerun()
     if c3.button("删", key=f"d_{s['id']}", use_container_width=True):
         st.session_state.schemes = [x for x in st.session_state.schemes if x['id'] != s['id']]
-        delete_scheme_from_db(s['id']) 
+        delete_scheme_from_db(s['id'])
         st.rerun()
     if s['active']: active_schemes.append(s)
 
@@ -446,22 +485,21 @@ if st.session_state.schemes:
         for s in st.session_state.schemes:
             g_name = s.get('group_name', '').strip() or "（未分组）"
             groups.setdefault(g_name, []).append(s)
-            
+
         for g_name, s_list in groups.items():
             if g_name == "（未分组）":
                 for s in s_list: render_scheme_row(s)
             else:
                 group_active = all(s['active'] for s in s_list)
                 new_group_active = st.checkbox(f"**组合: {g_name}**", value=group_active, key=f"grp_{g_name}")
-                
+
                 if new_group_active != group_active:
                     for s in s_list:
                         s['active'] = new_group_active
                         st.session_state[f"chk_{s['id']}"] = new_group_active
-                    save_batch_schemes_to_db(s_list) 
+                    save_batch_schemes_to_db(s_list)
                     st.rerun()
 
-                # 💡 智能勾选修改面板
                 with st.expander(f"🛠️ 批量修改 {g_name} 配置", expanded=False):
                     sample_s = s_list[0] if s_list else {}
                     default_bet = sample_s.get('bet', 10)
@@ -473,16 +511,14 @@ if st.session_state.schemes:
                     with c_b1:
                         chk_bet = st.checkbox("修改单注金额", key=f"chk_b_{g_name}")
                         b_bet = st.number_input("输入金额", value=int(default_bet), step=1, disabled=not chk_bet, key=f"b_bet_{g_name}", label_visibility="collapsed")
-                        
                         chk_odd1 = st.checkbox("修改赔率 1", key=f"chk_o1_{g_name}")
                         b_odd1 = st.number_input("输入赔率 1", value=float(default_odd1), step=1.0, disabled=not chk_odd1, key=f"b_odd1_{g_name}", label_visibility="collapsed")
                     with c_b2:
                         chk_reb = st.checkbox("修改退水比例", key=f"chk_r_{g_name}")
                         b_rebate = st.number_input("输入退水", value=float(default_reb), step=0.005, format="%.3f", disabled=not chk_reb, key=f"b_rebate_{g_name}", label_visibility="collapsed")
-                        
                         chk_odd2 = st.checkbox("修改赔率 2", key=f"chk_o2_{g_name}")
                         b_odd2 = st.number_input("输入赔率 2", value=float(default_odd2), step=1.0, disabled=not chk_odd2, key=f"b_odd2_{g_name}", label_visibility="collapsed")
-                    
+
                     if st.button("✅ 应用勾选的修改", key=f"apply_b_{g_name}", use_container_width=True):
                         if not (chk_bet or chk_reb or chk_odd1 or chk_odd2):
                             st.warning("请先勾选需要修改的项目")
@@ -490,18 +526,13 @@ if st.session_state.schemes:
                             changed = False
                             for s in s_list:
                                 if chk_bet and s['bet'] != int(b_bet):
-                                    s['bet'] = int(b_bet)
-                                    changed = True
+                                    s['bet'] = int(b_bet); changed = True
                                 if chk_reb and s['rebate'] != b_rebate:
-                                    s['rebate'] = b_rebate
-                                    changed = True
+                                    s['rebate'] = b_rebate; changed = True
                                 if chk_odd1 and s.get('odds_1') != b_odd1:
-                                    s['odds_1'] = b_odd1
-                                    changed = True
+                                    s['odds_1'] = b_odd1; changed = True
                                 if chk_odd2 and s.get('odds_2') is not None and s.get('odds_2') != b_odd2:
-                                    s['odds_2'] = b_odd2
-                                    changed = True
-                                    
+                                    s['odds_2'] = b_odd2; changed = True
                             if changed:
                                 save_batch_schemes_to_db(s_list)
                                 st.toast(f"组合 {g_name} 批量修改已生效")
@@ -518,10 +549,10 @@ st.markdown(f"<h2 style='font-size: 20px; display:inline-block;'>历史盈亏回
 c_lottery, c_action = st.columns([1.5, 2.5])
 with c_lottery:
     selected_lottery = st.selectbox("目标彩种", available_lotteries)
-    st.query_params["lottery"] = selected_lottery 
-    
+    st.query_params["lottery"] = selected_lottery
+
     is_high_freq = ("宾果" in selected_lottery or "加拿大" in selected_lottery)
-    
+
     if is_high_freq:
         st_autorefresh(interval=60000, limit=None, key="high_freq_refresh")
         sync_time_key = f"last_sync_time_{selected_lottery}"
@@ -530,7 +561,7 @@ with c_lottery:
         if current_time - last_sync > 50:
             auto_sync_high_freq(selected_lottery)
             st.session_state[sync_time_key] = current_time
-            
+
     df_all = load_data_from_db(selected_lottery)
 
 with c_action:
@@ -545,7 +576,6 @@ with c_action:
         st.session_state.sync_msg = msg
         st.rerun()
 
-# 💡 显示抓取结果提示
 if st.session_state.sync_msg:
     if "✅" in st.session_state.sync_msg:
         st.success(st.session_state.sync_msg)
@@ -559,7 +589,7 @@ if not df_all.empty:
     latest_row = df_all.iloc[-1]
     latest_issue, latest_date = latest_row['期号'], latest_row['开奖日期'].strftime('%Y-%m-%d %H:%M')
     latest_normals, latest_special = parse_draw(latest_row)
-    
+
     if latest_normals:
         balls_html = "".join([f"<div class='{get_ball_class(n)}'>{n:02d}</div>" for n in latest_normals])
         balls_html += f"<div class='{get_ball_class(latest_special, True)}'>{latest_special:02d}</div>"
@@ -576,7 +606,7 @@ with st.expander("报警线设置与图表调节", expanded=False):
     c_alert1, c_alert2 = st.columns(2)
     with c_alert1: st.number_input("正峰值报警线 (元) - 止盈", step=1000.0, key="pos_alert", on_change=sync_alerts_to_url)
     with c_alert2: st.number_input("负峰值报警线 (元) - 止损", step=-1000.0, key="neg_alert", on_change=sync_alerts_to_url)
-    
+
     c_height, c_dtick = st.columns(2)
     with c_height:
         new_height = st.slider("图表高度", min_value=250, max_value=900, value=st.session_state.chart_height, step=50)
@@ -584,7 +614,6 @@ with st.expander("报警线设置与图表调节", expanded=False):
             st.session_state.chart_height = new_height
             st.query_params["chart_height"] = str(new_height)
             st.rerun()
-            
     with c_dtick:
         new_dtick = st.number_input("坐标轴主单位 (Y轴)", min_value=100, max_value=1000000, value=st.session_state.dtick_val, step=1000)
         if new_dtick != st.session_state.dtick_val:
@@ -601,7 +630,7 @@ def calculate_scheme_cached(df_filtered, scheme, time_filter=""):
         if sub in ["3中3", "3中2"]: bet_count = len(list(itertools.combinations(range(n), 3)))
         elif sub == "2中2": bet_count = len(list(itertools.combinations(range(n), 2)))
         else: bet_count = len(list(itertools.combinations(range(n), 2)))
-    else: 
+    else:
         L, R = len(scheme['numbers']), len(scheme['numbers2'])
         if sub in ["2中2", "特串"]: bet_count = L * R
         else: bet_count = int(L*(L-1)/2)*R + L*int(R*(R-1)/2)
@@ -612,7 +641,7 @@ def calculate_scheme_cached(df_filtered, scheme, time_filter=""):
         if time_filter and time_filter not in row['开奖日期'].strftime('%H:%M'): continue
         draw_normals, draw_special = set(row['正码']), row['特码']
         h2, h3, hn = 0, 0, 0
-        
+
         if cat == "特码类":
             pos_idx = scheme['pos_index'] - 1
             draw_num = row['正码'][pos_idx] if pos_idx < 6 else row['特码']
@@ -664,7 +693,7 @@ def calculate_scheme_cached(df_filtered, scheme, time_filter=""):
         pl = prize - actual_cost
         total_hit = h2 + h3 if sub == "3中2" else hn
         results.append({"期号": row['期号'], "开奖日期": row['开奖日期'], "正码": row['正码'], "特码": draw_special, "命中注数": total_hit, "本期盈亏": round(pl, 2)})
-        
+
     res_df = pd.DataFrame(results)
     if not res_df.empty: res_df['累计盈亏'] = res_df['本期盈亏'].cumsum()
     return res_df
@@ -677,27 +706,27 @@ else:
     if df_filtered.empty:
         st.warning("当前日期范围内云端没有数据！请调整左侧时间范围。")
         st.stop()
-        
+
     df_filtered["正码"], df_filtered["特码"] = zip(*df_filtered.apply(parse_draw, axis=1))
-    
+
     total_schemes = len(active_schemes)
     total_days = len(df_filtered)
     progress_text = f"正在计算历史盈亏... (共 {total_days} 期数据)"
     my_bar = st.progress(0, text=progress_text)
-    
+
     scheme_results = {}
     all_res_dfs = []
-    
+
     for i, scheme in enumerate(active_schemes):
         res = calculate_scheme_cached(df_filtered, scheme, "")
         scheme_results[scheme['id']] = res
         if not res.empty:
             res['方案名称'] = scheme['name']
             all_res_dfs.append(res)
-            
+
         pct = int((i + 1) / total_schemes * 100)
         my_bar.progress((i + 1) / total_schemes, text=f"正在计算方案: {scheme['name']} ({pct}%) | 已处理 {total_days} 期")
-        
+
     my_bar.empty()
 
     # ================= 🚀 全局合并顶图 =================
@@ -713,12 +742,11 @@ else:
         global_low_peak_issue = global_merged.loc[global_merged['累计盈亏'].idxmin(), '期号']
         global_latest_pl = global_merged.iloc[-1]['累计盈亏']
 
-        # 全局报警
         alert_pos_val = st.session_state.pos_alert
         alert_neg_val = st.session_state.neg_alert
         trigger_pos = (alert_pos_val != 0) and (global_latest_pl >= alert_pos_val)
         trigger_neg = (alert_neg_val != 0) and (global_latest_pl <= alert_neg_val)
-        
+
         if trigger_pos or trigger_neg:
             play_beep_sound()
             if trigger_pos and trigger_neg:
@@ -729,7 +757,7 @@ else:
                 st.warning(f"⚠️ **止损报警！** [全局合计] 最新累计盈亏 ¥{global_latest_pl:,.2f} 跌破负峰值报警线 (设定线: ¥{alert_neg_val:,.2f})")
 
         st.markdown(f"### 🌟 全局方案合并总盈亏")
-        
+
         c_mid, c_right = st.columns([1.5, 3])
         with c_mid:
             st.markdown(f"""
@@ -740,13 +768,13 @@ else:
                 <div class="peak-text-neg" style="color: #EF4444; font-size: 13px; margin-top: 3px;">最低: ¥ {global_low_peak_val:,.2f} ({global_low_peak_issue}期)</div>
             </div>
             """, unsafe_allow_html=True)
-        
+
         with c_right:
             fig_global = px.line(global_merged, x="期号", y="累计盈亏", markers=True, template="plotly_dark")
             fig_global.update_layout(
-                plot_bgcolor='rgba(0,0,0,0)', paper_bgcolor='rgba(0,0,0,0)', 
-                height=st.session_state.chart_height, margin=dict(l=10, r=10, t=25, b=5), 
-                title=dict(text="全局合并总盈亏走势", font=dict(size=12, color="#A3A3A3")), 
+                plot_bgcolor='rgba(0,0,0,0)', paper_bgcolor='rgba(0,0,0,0)',
+                height=st.session_state.chart_height, margin=dict(l=10, r=10, t=25, b=5),
+                title=dict(text="全局合并总盈亏走势", font=dict(size=12, color="#A3A3A3")),
                 yaxis=dict(dtick=st.session_state.dtick_val)
             )
             fig_global.add_scatter(x=[global_peak_issue], y=[global_peak_val], mode='markers+text', text=[f"最高: {global_peak_val:,.0f}"], textposition="top center", marker=dict(size=8, color='#22C55E', symbol='star'), textfont=dict(color='#22C55E', size=10))
@@ -771,10 +799,10 @@ else:
             res = scheme_results.get(s['id'])
             if res is not None and not res.empty:
                 group_res_dfs.append(res)
-                
+
         if not group_res_dfs:
             continue
-            
+
         g_combined = pd.concat(group_res_dfs)
         g_merged = g_combined.groupby(['期号', '开奖日期']).agg({'命中注数': 'sum', '本期盈亏': 'sum'}).reset_index()
         g_merged['累计盈亏'] = g_merged['本期盈亏'].cumsum()
@@ -784,14 +812,13 @@ else:
         g_peak_issue = g_merged.loc[g_merged['累计盈亏'].idxmax(), '期号']
         g_low_peak_val = g_merged['累计盈亏'].min()
         g_low_peak_issue = g_merged.loc[g_merged['累计盈亏'].idxmin(), '期号']
-        
         g_latest_pl = g_merged.iloc[-1]['累计盈亏']
 
         alert_pos_val = st.session_state.pos_alert
         alert_neg_val = st.session_state.neg_alert
         trigger_pos = (alert_pos_val != 0) and (g_latest_pl >= alert_pos_val)
         trigger_neg = (alert_neg_val != 0) and (g_latest_pl <= alert_neg_val)
-        
+
         if trigger_pos or trigger_neg:
             play_beep_sound()
             if trigger_pos and trigger_neg:
@@ -802,7 +829,7 @@ else:
                 st.warning(f"⚠️ **止损报警！** [{g_name}] 最新累计盈亏 ¥{g_latest_pl:,.2f} 跌破负峰值报警线 (设定线: ¥{alert_neg_val:,.2f})")
 
         st.markdown(f"### 大方案合并盈亏 ({g_name})")
-        
+
         c_mid, c_right = st.columns([1.5, 3])
         with c_mid:
             st.markdown(f"""
@@ -813,13 +840,13 @@ else:
                 <div class="peak-text-neg" style="color: #EF4444; font-size: 13px; margin-top: 3px;">最低: ¥ {g_low_peak_val:,.2f} ({g_low_peak_issue}期)</div>
             </div>
             """, unsafe_allow_html=True)
-        
+
         with c_right:
             fig_g = px.line(g_merged, x="期号", y="累计盈亏", markers=True, template="plotly_dark")
             fig_g.update_layout(
-                plot_bgcolor='rgba(0,0,0,0)', paper_bgcolor='rgba(0,0,0,0)', 
-                height=st.session_state.chart_height, margin=dict(l=10, r=10, t=25, b=5), 
-                title=dict(text=f"{g_name} 合并总盈亏走势", font=dict(size=12, color="#A3A3A3")), 
+                plot_bgcolor='rgba(0,0,0,0)', paper_bgcolor='rgba(0,0,0,0)',
+                height=st.session_state.chart_height, margin=dict(l=10, r=10, t=25, b=5),
+                title=dict(text=f"{g_name} 合并总盈亏走势", font=dict(size=12, color="#A3A3A3")),
                 yaxis=dict(dtick=st.session_state.dtick_val)
             )
             fig_g.add_scatter(x=[g_peak_issue], y=[g_peak_val], mode='markers+text', text=[f"最高: {g_peak_val:,.0f}"], textposition="top center", marker=dict(size=8, color='#22C55E', symbol='star'), textfont=dict(color='#22C55E', size=10))
@@ -829,26 +856,26 @@ else:
 
         with st.expander(f"查看 {g_name} 每日明细记录", expanded=False):
             st.dataframe(g_merged, use_container_width=True, hide_index=True, height=200)
-            
+
         st.markdown("<br>", unsafe_allow_html=True)
 
     st.markdown("---")
     st.markdown("### 各方案独立明细 (下拉选择查看，防止卡顿)")
-    
+
     selected_scheme_name = st.selectbox("选择要查看的方案", [s['name'] for s in active_schemes])
     selected_scheme = next(s for s in active_schemes if s['name'] == selected_scheme_name)
-    
+
     res_df = scheme_results.get(selected_scheme['id'])
     if res_df is not None and not res_df.empty:
         total_pl = res_df['本期盈亏'].sum()
         win_periods = len(res_df[res_df['命中注数'] > 0])
         win_rate = (win_periods / len(res_df) * 100) if len(res_df) > 0 else 0
-        
+
         s_peak_value = res_df['累计盈亏'].max()
         s_peak_issue = res_df.loc[res_df['累计盈亏'].idxmax(), '期号']
         s_low_peak_value = res_df['累计盈亏'].min()
         s_low_peak_issue = res_df.loc[res_df['累计盈亏'].idxmin(), '期号']
-        
+
         col_res_left, col_res_right = st.columns([1.5, 3])
         with col_res_left:
             st.markdown(f"""
@@ -864,13 +891,13 @@ else:
                 <div class="text-gray" style="color: #A3A3A3; font-size: 13px; margin-top: 5px;">命中 {win_periods} / 总 {len(res_df)} 期</div>
             </div>
             """, unsafe_allow_html=True)
-        
+
         with col_res_right:
             fig = px.line(res_df, x="期号", y="累计盈亏", markers=True, template="plotly_dark")
             fig.update_layout(
-                plot_bgcolor='rgba(0,0,0,0)', paper_bgcolor='rgba(0,0,0,0)', 
-                height=st.session_state.chart_height + 30, margin=dict(l=10, r=10, t=25, b=5), 
-                title=dict(text=f"{selected_scheme['name']} 盈亏走势", font=dict(size=12, color="#A3A3A3")), 
+                plot_bgcolor='rgba(0,0,0,0)', paper_bgcolor='rgba(0,0,0,0)',
+                height=st.session_state.chart_height + 30, margin=dict(l=10, r=10, t=25, b=5),
+                title=dict(text=f"{selected_scheme['name']} 盈亏走势", font=dict(size=12, color="#A3A3A3")),
                 yaxis=dict(dtick=st.session_state.dtick_val)
             )
             fig.add_scatter(x=[s_peak_issue], y=[s_peak_value], mode='markers+text', text=[f"最高: {s_peak_value:,.0f}"], textposition="top center", marker=dict(size=8, color='#22C55E', symbol='star'), textfont=dict(color='#22C55E', size=10))
