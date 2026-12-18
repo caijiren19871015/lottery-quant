@@ -43,12 +43,12 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ================= 🔧 全局常量 =================
-PAGE_PARAM = "page"          # 分页参数名（如 ?page=2 无效，可改 pageNo / current / pageIndex）
-LOW_FREQ_MAX_PAGES = 60      # 低频最多翻页数
+PAGE_PARAM = "page"
+LOW_FREQ_MAX_PAGES = 60
 API_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://166w2.com/"}
 API_BASE = "https://data.kai8.us/api/lottery"
 
-# ================= 🗄️ 云端数据库配置（编码修复 + 去除硬编码密码） =================
+# ================= 🗄️ 云端数据库配置（兼容 SQLAlchemy 2.0） =================
 @st.cache_resource
 def get_db_engine():
     try:
@@ -57,7 +57,6 @@ def get_db_engine():
         st.error("❌ 未配置 DB_URL，请在 Streamlit secrets 中设置")
         st.stop()
 
-    # 强制 UTF8 编码（通过 URL 与 connect_args 双保险）
     if "client_encoding" not in db_url:
         sep = "&" if "?" in db_url else "?"
         db_url = f"{db_url}{sep}client_encoding=utf8"
@@ -70,7 +69,6 @@ def get_db_engine():
             "connect_timeout": 10,
             "options": "-c client_encoding=UTF8",
         },
-        # 注意：SQLAlchemy 2.0 已移除 encoding="utf-8"，不要写
     )
 
 engine = get_db_engine()
@@ -114,7 +112,6 @@ LOTTERY_MAP = {
 }
 
 def upsert_new_rows(df_new, lottery_name):
-    """按 (lottery_name, issue) 去重写入，支持补历史断档。返回新增条数。"""
     if df_new is None or df_new.empty:
         return 0
 
@@ -149,9 +146,7 @@ def upsert_new_rows(df_new, lottery_name):
         st.error(f"❌ 写入数据库失败: {e}")
         return 0
 
-
 def fetch_low_freq_kai8(lottery_name, max_pages=LOW_FREQ_MAX_PAGES):
-    """分页抓取该彩种全部历史。"""
     config = LOTTERY_MAP.get(lottery_name)
     if not config:
         return pd.DataFrame()
@@ -186,7 +181,6 @@ def fetch_low_freq_kai8(lottery_name, max_pages=LOW_FREQ_MAX_PAGES):
 
     return pd.DataFrame(rows)
 
-
 def force_sync_low_freq(lottery_name):
     config = LOTTERY_MAP.get(lottery_name)
     if not config:
@@ -200,7 +194,6 @@ def force_sync_low_freq(lottery_name):
     if n:
         return f"✅ 补齐完成，新增 {n} 条（抓取 {len(df)} 条，去重后入库）"
     return f"✅ 已是最新（抓取 {len(df)} 条，去重后无新增）"
-
 
 def auto_sync_high_freq(lottery_name):
     config = LOTTERY_MAP.get(lottery_name)
@@ -246,7 +239,6 @@ def auto_sync_high_freq(lottery_name):
     n = upsert_new_rows(df_new, lottery_name)
     return n > 0
 
-
 # ================= 💾 数据库缓存层 =================
 @st.cache_data(ttl=10, show_spinner=False)
 def load_data_from_db(lottery_name):
@@ -256,7 +248,6 @@ def load_data_from_db(lottery_name):
     df["开奖日期"] = pd.to_datetime(df["开奖日期"], errors='coerce').dt.tz_localize(None)
     df["日期_only"] = df["开奖日期"].dt.date
     return df.dropna(subset=["开奖日期"]).sort_values(by="期号", ascending=True)
-
 
 # ================= 💾 方案云端保存 =================
 def save_scheme_to_db(scheme):
@@ -308,7 +299,6 @@ if 'editing_id' not in st.session_state:
 if 'sync_msg' not in st.session_state:
     st.session_state.sync_msg = None
 
-# URL 记忆
 if "chart_height" not in st.session_state: st.session_state.chart_height = int(st.query_params.get("chart_height", 350))
 if "dtick_val" not in st.session_state: st.session_state.dtick_val = int(st.query_params.get("dtick_val", 10000))
 if "pos_alert" not in st.session_state: st.session_state.pos_alert = float(st.query_params.get("pos_alert", 0.0))
@@ -588,21 +578,15 @@ if not df_all.empty:
     if latest_normals:
         balls_html = "".join([f"<div class='{get_ball_class(n)}'>{n:02d}</div>" for n in latest_normals])
         balls_html += f"<div class='{get_ball_class(latest_special, True)}'>{latest_special:02d}</div>"
-        st.markdown(f"""
-        <div style="background-color: #121212; border: 1px solid #262626; border-radius: 6px; padding: 8px 12px; margin-top: 5px; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;">
-            <div><span style="color: #FFF; font-weight: bold; font-size: 14px;">第 {latest_issue} 期</span><span style="color: #666; font-size: 12px; margin-left: 10px;">{latest_date}</span></div>
-            <div class="ball-container">{balls_html}</div>
-        </div>
-        """, unsafe_allow_html=True)
+        st.markdown(f"<div style='background-color:#121212;border:1px solid #262626;border-radius:6px;padding:8px 12px;margin-top:5px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;'><div><span style='color:#FFF;font-weight:bold;font-size:14px;'>第 {latest_issue} 期</span><span style='color:#666;font-size:12px;margin-left:10px;'>{latest_date}</span></div><div class='ball-container'>{balls_html}</div></div>", unsafe_allow_html=True)
 
-# ================= 📅 新增：历史开奖记录（可隐藏/可追溯缺漏） =================
+# ================= 📅 历史开奖记录（可隐藏/可追溯缺漏） =================
 if not df_all.empty:
     with st.expander("📅 历史开奖记录（点击展开追溯/查漏）", expanded=False):
         _hist_base = df_all[(df_all["日期_only"] >= start_date) & (df_all["日期_only"] <= end_date)].copy()
         if _hist_base.empty:
             st.caption("当前时间范围内没有开奖记录。")
         else:
-            # 按时间升序计算相邻期号断档（仅对纯数字期号有效）
             _hist_base = _hist_base.sort_values(by="开奖日期", ascending=True).reset_index(drop=True)
             _hist_base["缺漏提示"] = ""
             try:
@@ -666,16 +650,18 @@ if not df_all.empty:
                         if r_gap else ""
                     )
 
-                    st.markdown(f"""
-                    <div style="background-color:#121212; border:1px solid #262626; border-radius:6px; padding:6px 12px; margin-bottom:6px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px;">
-                        <div>
-                            <span style="color:#FFF; font-weight:bold; font-size:14px;">第 {r_issue} 期</span>
-                            <span style="color:#666; font-size:12px; margin-left:10px;">{r_date}</span>
-                            {gap_badge}
-                        </div>
-                        <div class="ball-container">{balls_html}</div>
-                    </div>
-                    """, unsafe_allow_html=True)
+                    row_html = (
+                        f"<div style='background-color:#121212;border:1px solid #262626;"
+                        f"border-radius:6px;padding:6px 12px;margin-bottom:6px;"
+                        f"display:flex;align-items:center;justify-content:space-between;"
+                        f"flex-wrap:wrap;gap:10px;'>"
+                        f"<div><span style='color:#FFF;font-weight:bold;font-size:14px;'>第 {r_issue} 期</span>"
+                        f"<span style='color:#666;font-size:12px;margin-left:10px;'>{r_date}</span>"
+                        f"{gap_badge}</div>"
+                        f"<div class='ball-container'>{balls_html}</div>"
+                        f"</div>"
+                    )
+                    st.markdown(row_html, unsafe_allow_html=True)
 
 # 💡 报警线设置与图表调节面板
 with st.expander("报警线设置与图表调节", expanded=False):
@@ -806,7 +792,6 @@ else:
 
     my_bar.empty()
 
-    # ================= 🚀 全局合并顶图 =================
     if all_res_dfs:
         combined_all_df = pd.concat(all_res_dfs)
         global_merged = combined_all_df.groupby(['期号', '开奖日期']).agg({'命中注数': 'sum', '本期盈亏': 'sum'}).reset_index()
@@ -833,18 +818,11 @@ else:
             elif trigger_neg:
                 st.warning(f"⚠️ **止损报警！** [全局合计] 最新累计盈亏 ¥{global_latest_pl:,.2f} 跌破负峰值报警线 (设定线: ¥{alert_neg_val:,.2f})")
 
-        st.markdown(f"### 🌟 全局方案合并总盈亏")
+        st.markdown("### 🌟 全局方案合并总盈亏")
 
         c_mid, c_right = st.columns([1.5, 3])
         with c_mid:
-            st.markdown(f"""
-            <div class="custom-card" style="border-left: 4px solid {'#22C55E' if global_total_pl >= 0 else '#EF4444'}; padding: 15px; background: #121212; border-radius: 6px;">
-                <div class="text-gray" style="color: #A3A3A3; font-size: 13px;">合计盈亏 (元)</div>
-                <div class="huge-number" style="font-size: 36px; font-weight: 800; color: {'#22C55E' if global_total_pl >= 0 else '#EF4444'};">¥ {global_total_pl:,.2f}</div>
-                <div class="peak-text-pos" style="color: #22C55E; font-size: 13px; margin-top: 5px;">最高: ¥ {global_peak_val:,.2f} ({global_peak_issue}期)</div>
-                <div class="peak-text-neg" style="color: #EF4444; font-size: 13px; margin-top: 3px;">最低: ¥ {global_low_peak_val:,.2f} ({global_low_peak_issue}期)</div>
-            </div>
-            """, unsafe_allow_html=True)
+            st.markdown(f"<div class='custom-card' style='border-left:4px solid {'#22C55E' if global_total_pl >= 0 else '#EF4444'};padding:15px;background:#121212;border-radius:6px;'><div class='text-gray' style='color:#A3A3A3;font-size:13px;'>合计盈亏 (元)</div><div class='huge-number' style='font-size:36px;font-weight:800;color:{'#22C55E' if global_total_pl >= 0 else '#EF4444'};'>¥ {global_total_pl:,.2f}</div><div class='peak-text-pos' style='color:#22C55E;font-size:13px;margin-top:5px;'>最高: ¥ {global_peak_val:,.2f} ({global_peak_issue}期)</div><div class='peak-text-neg' style='color:#EF4444;font-size:13px;margin-top:3px;'>最低: ¥ {global_low_peak_val:,.2f} ({global_low_peak_issue}期)</div></div>", unsafe_allow_html=True)
 
         with c_right:
             fig_global = px.line(global_merged, x="期号", y="累计盈亏", markers=True, template="plotly_dark")
@@ -864,7 +842,6 @@ else:
 
         st.markdown("<br><hr><br>", unsafe_allow_html=True)
 
-    # ================= 大方案独立出图 =================
     grouped_active = {}
     for s in active_schemes:
         g_name = s.get('group_name', '').strip() or "未分组"
@@ -909,14 +886,7 @@ else:
 
         c_mid, c_right = st.columns([1.5, 3])
         with c_mid:
-            st.markdown(f"""
-            <div class="custom-card" style="border-left: 4px solid {'#22C55E' if g_total_pl >= 0 else '#EF4444'}; padding: 15px; background: #121212; border-radius: 6px;">
-                <div class="text-gray" style="color: #A3A3A3; font-size: 13px;">合计盈亏 (元)</div>
-                <div class="huge-number" style="font-size: 36px; font-weight: 800; color: {'#22C55E' if g_total_pl >= 0 else '#EF4444'};">¥ {g_total_pl:,.2f}</div>
-                <div class="peak-text-pos" style="color: #22C55E; font-size: 13px; margin-top: 5px;">最高: ¥ {g_peak_val:,.2f} ({g_peak_issue}期)</div>
-                <div class="peak-text-neg" style="color: #EF4444; font-size: 13px; margin-top: 3px;">最低: ¥ {g_low_peak_val:,.2f} ({g_low_peak_issue}期)</div>
-            </div>
-            """, unsafe_allow_html=True)
+            st.markdown(f"<div class='custom-card' style='border-left:4px solid {'#22C55E' if g_total_pl >= 0 else '#EF4444'};padding:15px;background:#121212;border-radius:6px;'><div class='text-gray' style='color:#A3A3A3;font-size:13px;'>合计盈亏 (元)</div><div class='huge-number' style='font-size:36px;font-weight:800;color:{'#22C55E' if g_total_pl >= 0 else '#EF4444'};'>¥ {g_total_pl:,.2f}</div><div class='peak-text-pos' style='color:#22C55E;font-size:13px;margin-top:5px;'>最高: ¥ {g_peak_val:,.2f} ({g_peak_issue}期)</div><div class='peak-text-neg' style='color:#EF4444;font-size:13px;margin-top:3px;'>最低: ¥ {g_low_peak_val:,.2f} ({g_low_peak_issue}期)</div></div>", unsafe_allow_html=True)
 
         with c_right:
             fig_g = px.line(g_merged, x="期号", y="累计盈亏", markers=True, template="plotly_dark")
@@ -955,19 +925,7 @@ else:
 
         col_res_left, col_res_right = st.columns([1.5, 3])
         with col_res_left:
-            st.markdown(f"""
-            <div class="custom-card" style="border-left: 4px solid {'#22C55E' if total_pl >= 0 else '#EF4444'}; padding: 15px; background: #121212; border-radius: 6px;">
-                <div class="text-gray" style="color: #A3A3A3; font-size: 13px;">累计盈亏 (元)</div>
-                <div class="huge-number" style="font-size: 36px; font-weight: 800; color: {'#22C55E' if total_pl >= 0 else '#EF4444'};">¥ {total_pl:,.2f}</div>
-                <div class="peak-text-pos" style="color: #22C55E; font-size: 13px; margin-top: 5px;">最高: ¥ {s_peak_value:,.2f} ({s_peak_issue}期)</div>
-                <div class="peak-text-neg" style="color: #EF4444; font-size: 13px; margin-top: 3px;">最低: ¥ {s_low_peak_value:,.2f} ({s_low_peak_issue}期)</div>
-            </div>
-            <div class="custom-card" style="margin-top: 10px; padding: 15px; background: #121212; border-radius: 6px;">
-                <div class="text-gray" style="color: #A3A3A3; font-size: 13px;">胜率</div>
-                <div class="huge-number" style="color: #FFF; font-size: 36px; font-weight: 800;">{win_rate:.1f}%</div>
-                <div class="text-gray" style="color: #A3A3A3; font-size: 13px; margin-top: 5px;">命中 {win_periods} / 总 {len(res_df)} 期</div>
-            </div>
-            """, unsafe_allow_html=True)
+            st.markdown(f"<div class='custom-card' style='border-left:4px solid {'#22C55E' if total_pl >= 0 else '#EF4444'};padding:15px;background:#121212;border-radius:6px;'><div class='text-gray' style='color:#A3A3A3;font-size:13px;'>累计盈亏 (元)</div><div class='huge-number' style='font-size:36px;font-weight:800;color:{'#22C55E' if total_pl >= 0 else '#EF4444'};'>¥ {total_pl:,.2f}</div><div class='peak-text-pos' style='color:#22C55E;font-size:13px;margin-top:5px;'>最高: ¥ {s_peak_value:,.2f} ({s_peak_issue}期)</div><div class='peak-text-neg' style='color:#EF4444;font-size:13px;margin-top:3px;'>最低: ¥ {s_low_peak_value:,.2f} ({s_low_peak_issue}期)</div></div><div class='custom-card' style='margin-top:10px;padding:15px;background:#121212;border-radius:6px;'><div class='text-gray' style='color:#A3A3A3;font-size:13px;'>胜率</div><div class='huge-number' style='color:#FFF;font-size:36px;font-weight:800;'>{win_rate:.1f}%</div><div class='text-gray' style='color:#A3A3A3;font-size:13px;margin-top:5px;'>命中 {win_periods} / 总 {len(res_df)} 期</div></div>", unsafe_allow_html=True)
 
         with col_res_right:
             fig = px.line(res_df, x="期号", y="累计盈亏", markers=True, template="plotly_dark")
