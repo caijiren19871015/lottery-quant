@@ -43,7 +43,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ================= 🔧 全局常量 =================
-PAGE_PARAM = "page"          # 分页参数名
+PAGE_PARAM = "page"          # 分页参数名（如 ?page=2 无效，可改 pageNo / current / pageIndex）
 LOW_FREQ_MAX_PAGES = 60      # 低频最多翻页数
 API_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://166w2.com/"}
 API_BASE = "https://data.kai8.us/api/lottery"
@@ -57,7 +57,7 @@ def get_db_engine():
         st.error("❌ 未配置 DB_URL，请在 Streamlit secrets 中设置")
         st.stop()
 
-    # 确保连接强制 UTF8
+    # 强制 UTF8 编码（通过 URL 与 connect_args 双保险）
     if "client_encoding" not in db_url:
         sep = "&" if "?" in db_url else "?"
         db_url = f"{db_url}{sep}client_encoding=utf8"
@@ -70,7 +70,7 @@ def get_db_engine():
             "connect_timeout": 10,
             "options": "-c client_encoding=UTF8",
         },
-        # ❌ 已移除 encoding="utf-8" 以兼容 SQLAlchemy 2.0
+        # 注意：SQLAlchemy 2.0 已移除 encoding="utf-8"，不要写
     )
 
 engine = get_db_engine()
@@ -151,7 +151,7 @@ def upsert_new_rows(df_new, lottery_name):
 
 
 def fetch_low_freq_kai8(lottery_name, max_pages=LOW_FREQ_MAX_PAGES):
-    """分页抓取该彩种全部历史。返回 DataFrame(lottery_name, issue, draw_time, draw_code)。"""
+    """分页抓取该彩种全部历史。"""
     config = LOTTERY_MAP.get(lottery_name)
     if not config:
         return pd.DataFrame()
@@ -594,6 +594,88 @@ if not df_all.empty:
             <div class="ball-container">{balls_html}</div>
         </div>
         """, unsafe_allow_html=True)
+
+# ================= 📅 新增：历史开奖记录（可隐藏/可追溯缺漏） =================
+if not df_all.empty:
+    with st.expander("📅 历史开奖记录（点击展开追溯/查漏）", expanded=False):
+        _hist_base = df_all[(df_all["日期_only"] >= start_date) & (df_all["日期_only"] <= end_date)].copy()
+        if _hist_base.empty:
+            st.caption("当前时间范围内没有开奖记录。")
+        else:
+            # 按时间升序计算相邻期号断档（仅对纯数字期号有效）
+            _hist_base = _hist_base.sort_values(by="开奖日期", ascending=True).reset_index(drop=True)
+            _hist_base["缺漏提示"] = ""
+            try:
+                _issues_int = pd.to_numeric(_hist_base["期号"], errors="coerce")
+                _diffs = _issues_int.diff()
+                _gap_mask = _diffs > 1
+                _hist_base.loc[_gap_mask, "缺漏提示"] = (
+                    "⚠️ 断档（缺 " + (_diffs[_gap_mask].astype(int) - 1).astype(str) + " 期）"
+                )
+            except Exception:
+                pass
+
+            ch1, ch2, ch3 = st.columns([1.2, 1.5, 1.5])
+            with ch1:
+                sort_desc = st.checkbox("倒序查看（最新在前）", value=True, key="hist_sort_desc")
+            with ch2:
+                only_gap = st.checkbox("只看断档/缺漏期", value=False, key="hist_only_gap")
+            with ch3:
+                show_balls = st.checkbox("显示开奖号码（球）", value=True, key="hist_show_balls")
+
+            view_df = _hist_base.copy()
+            if only_gap:
+                view_df = view_df[view_df["缺漏提示"] != ""]
+            if sort_desc:
+                view_df = view_df.sort_values(by="开奖日期", ascending=False)
+
+            st.caption(f"当前范围共 {len(_hist_base)} 期；筛选后显示 {len(view_df)} 期。")
+            st.markdown("<hr style='margin:6px 0; border-color:#262626;'>", unsafe_allow_html=True)
+
+            if view_df.empty:
+                st.info("没有符合条件的记录。")
+            else:
+                if len(view_df) > 200:
+                    load_all_hist = st.checkbox(
+                        f"数据较多（{len(view_df)} 期），勾选加载全部（可能略卡）",
+                        value=False, key="hist_load_all"
+                    )
+                    if not load_all_hist:
+                        view_df = view_df.head(200)
+                        st.caption("默认仅显示前 200 期，勾选上方可加载全部。")
+
+                for _, row in view_df.iterrows():
+                    r_issue = row["期号"]
+                    r_date = row["开奖日期"].strftime("%Y-%m-%d %H:%M") if pd.notna(row["开奖日期"]) else ""
+                    r_gap = row.get("缺漏提示", "")
+
+                    try:
+                        normals, special = parse_draw(row)
+                    except Exception:
+                        normals, special = [], 0
+
+                    balls_html = ""
+                    if show_balls and normals:
+                        balls_html = "".join(
+                            [f"<div class='{get_ball_class(n)}'>{n:02d}</div>" for n in normals]
+                        )
+                        balls_html += f"<div class='{get_ball_class(special, True)}'>{special:02d}</div>"
+
+                    gap_badge = (
+                        f"<span style='color:#F59E0B; font-size:12px; margin-left:10px;'>{r_gap}</span>"
+                        if r_gap else ""
+                    )
+
+                    st.markdown(f"""
+                    <div style="background-color:#121212; border:1px solid #262626; border-radius:6px; padding:6px 12px; margin-bottom:6px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px;">
+                        <div>
+                            <span style="color:#FFF; font-weight:bold; font-size:14px;">第 {r_issue} 期</span>
+                            <span style="color:#666; font-size:12px; margin-left:10px;">{r_date}</span>
+                            {gap_badge}
+                        </div>
+                        <div class="ball-container">{balls_html}</div>
+                    </div>
+                    """, unsafe_allow_html=True)
 
 # 💡 报警线设置与图表调节面板
 with st.expander("报警线设置与图表调节", expanded=False):
